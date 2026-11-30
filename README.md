@@ -30,6 +30,24 @@
 > **Disclaimer:** The forks were vibe coded with Claude. 
 > I tried to keep the code clean and maintainable, but I know some dont like slop so be aware.
 
+## Install on a webOS TV (this fork)
+
+`.ipk` builds are made by GitHub Actions on every `v*` tag and published as a
+release, together with the Homebrew manifest and an `apps.json` index:
+
+1. Homebrew Channel on the TV → **Settings → Add repository**
+2. Enter this URL:
+   `https://github.com/Secas69/ihsplay/releases/latest/download/apps.json`
+3. Go back to the app list and install **IHSplay**
+
+The package ID stays `org.mariotaku.ihsplay`, so this replaces (or updates) the
+unmaintained upstream build. The version number is derived from the git tag, so
+it always sorts above upstream's `0.2.12`.
+
+For a crash/connection report: create an empty file named `debug` in the app
+directory next to the `ihsplay` binary, restart the app, then read
+`ihsplay.log` in the same directory.
+
 ```
     ______  _______       __
    /  _/ / / / ___/____  / /___ ___  __      In-Home
