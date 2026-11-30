@@ -230,7 +230,8 @@ static void discard_queued_cursor_actions(void) {
                 free(ctx->pixels);
                 free(ctx);
             }
-        } else if (action == cursor_select_main || action == cursor_delete_main || action == cursor_show_main) {
+        } else if (action == cursor_select_main || action == cursor_delete_main || action == cursor_show_main ||
+                   action == cursor_hide_main) {
             free(data);
         }
     }
@@ -499,7 +500,13 @@ static void session_hide_cursor(IHS_Session *session, void *context) {
     if (manager->cursor_mutex == NULL) {
         return;
     }
-    app_run_on_main(manager->app, cursor_hide_main, manager);
+    cursor_show_ctx_t *ctx = calloc(1, sizeof(cursor_show_ctx_t));
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->manager = manager;
+    ctx->epoch = manager->cursor_epoch;
+    app_run_on_main(manager->app, cursor_hide_main, ctx);
 }
 
 static bool session_set_cursor(IHS_Session *session, uint64_t cursorId, void *context) {
@@ -550,7 +557,7 @@ static void session_cursor_image(IHS_Session *session, const IHS_StreamInputCurs
         return;
     }
     if (image->width <= 0 || image->height <= 0 || image->width > CURSOR_MAX_DIMENSION ||
-        image->height > CURSOR_MAX_DIMENSION) {
+        image->height > CURSOR_MAX_DIMENSION || image->cursorId == 0) {
         commons_log_warn("StreamManager", "Ignoring cursor image with invalid size: %dx%d", image->width,
                          image->height);
         return;
@@ -759,10 +766,14 @@ static void cursor_show_main(app_t *app, void *context) {
 }
 
 static void cursor_hide_main(app_t *app, void *context) {
-    stream_manager_t *manager = context;
-    manager->cursor_visible = false;
-    session_cursor_set_visible(manager->cursor_overlay, false);
-    cursor_apply_main(app, manager);
+    cursor_show_ctx_t *ctx = context;
+    stream_manager_t *manager = ctx->manager;
+    if (ctx->epoch == manager->cursor_epoch) {
+        manager->cursor_visible = false;
+        session_cursor_set_visible(manager->cursor_overlay, false);
+        cursor_apply_main(app, manager);
+    }
+    free(ctx);
 }
 
 static void cursor_select_main(app_t *app, void *context) {
@@ -791,6 +802,7 @@ static void cursor_image_main(app_t *app, void *context) {
         cursor = SDL_CreateColorCursor(surface, ctx->hot_x, ctx->hot_y);
         SDL_FreeSurface(surface);
     }
+    bool sdl_stored = false;
     if (cursor == NULL) {
         // Not remembered, so the next setCursor makes the library request the
         // image again instead of permanently showing nothing.
@@ -839,14 +851,26 @@ static void cursor_image_main(app_t *app, void *context) {
         }
         if (entry != NULL) {
             cursor_ids_remember(manager, ctx->id);
+            sdl_stored = true;
             commons_log_info("StreamManager", "Cursor image %llu ready: %dx%d", (unsigned long long) ctx->id,
                              ctx->width, ctx->height);
         }
     }
     // The overlay needs the image even when SDL cannot create a cursor: on webOS the
     // SDL cursor is never rendered, the overlay is what makes it visible.
-    session_cursor_set_image(manager->cursor_overlay, ctx->id, ctx->pixels, ctx->width, ctx->height, ctx->hot_x,
-                             ctx->hot_y);
+    uint64_t evicted_id = 0;
+    bool overlay_stored = session_cursor_set_image(manager->cursor_overlay, ctx->id, ctx->pixels, ctx->width,
+                                                  ctx->height, ctx->hot_x, ctx->hot_y, &evicted_id);
+    if (evicted_id != 0) {
+        // The overlay dropped that image, so the mirror must forget it too, or a
+        // later setCursor would claim an image that cannot be drawn.
+        cursor_ids_forget(manager, evicted_id);
+    }
+    if (overlay_stored && !sdl_stored) {
+        // SDL could not build a cursor but the overlay has the image: answer
+        // setCursor with "known" instead of re-requesting it every time.
+        cursor_ids_remember(manager, ctx->id);
+    }
     if (manager->cursor_visible && manager->cursor_id == ctx->id) {
         cursor_apply_main(app, manager);
     }

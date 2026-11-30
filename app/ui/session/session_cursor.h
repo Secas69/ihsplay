@@ -18,9 +18,16 @@ session_cursor_t *session_cursor_create(void);
 
 void session_cursor_destroy(session_cursor_t *cursor);
 
-/** Stores or replaces the image of a host cursor. `argb` is 32-bit BGRA in memory. */
-void session_cursor_set_image(session_cursor_t *cursor, uint64_t id, const uint8_t *argb, int width, int height,
-                              int hot_x, int hot_y);
+/**
+ * Stores or replaces the image of a host cursor. `argb` is 32-bit ARGB, which is
+ * B, G, R, A in memory. Returns true when the image can be drawn.
+ *
+ * Every stored image gets its own descriptor address for its lifetime, because
+ * LVGL's SDL texture cache is keyed by that pointer. `evicted_id` (optional)
+ * receives the id of an image that had to be dropped to make room.
+ */
+bool session_cursor_set_image(session_cursor_t *cursor, uint64_t id, const uint8_t *argb, int width, int height,
+                              int hot_x, int hot_y, uint64_t *evicted_id);
 
 /** Selects which stored cursor image is displayed. */
 void session_cursor_select(session_cursor_t *cursor, uint64_t id);
