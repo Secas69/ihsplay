@@ -148,15 +148,21 @@ stream_manager_t *stream_manager_create(app_t *app) {
 
 void stream_manager_destroy(stream_manager_t *manager) {
     if (manager->session != NULL) {
-        // The worker posts main-thread actions, so it must not be joined while
-        // the main thread stops processing them: drain until it finalized.
-        manager->tearing_down = true;
+        // The worker and the IHS timer thread post blocking main-thread actions,
+        // so they must be released before touching the session locks and the
+        // worker must not be joined while the main thread stops pumping.
+        bool already_requested = manager->requested_disconnect;
+        SDL_AtomicSet(&manager->tearing_down, 1);
         if (manager->back_timer != 0) {
             SDL_RemoveTimer(manager->back_timer);
             manager->back_timer = 0;
         }
         manager->requested_disconnect = true;
-        if (manager->state != STREAM_MANAGER_STATE_IDLE) {
+        stream_manager_drain_main(manager->app);
+        if (manager->session != NULL && !already_requested &&
+            (manager->state == STREAM_MANAGER_STATE_CONNECTING || manager->state == STREAM_MANAGER_STATE_STREAMING)) {
+            // Only once: a second IHS_SessionDisconnect would overwrite the
+            // pending disconnect timer task inside the library.
             IHS_SessionDisconnect(manager->session);
         }
         Uint32 deadline = SDL_GetTicks() + 5000;
@@ -258,7 +264,10 @@ IHS_Session *stream_manager_active_session(const stream_manager_t *manager) {
 }
 
 void stream_manager_stop_active(stream_manager_t *manager) {
-    if (manager->state != STREAM_MANAGER_STATE_STREAMING) {
+    if (manager->requested_disconnect) {
+        return;
+    }
+    if (manager->state != STREAM_MANAGER_STATE_STREAMING && manager->state != STREAM_MANAGER_STATE_CONNECTING) {
         return;
     }
     manager->requested_disconnect = true;
@@ -413,7 +422,7 @@ static void session_connected(IHS_Session *session, void *context) {
     };
     // Skipped while shutting down: the main thread drains the queue but must not
     // block this thread, otherwise it could never join it.
-    if (!manager->tearing_down) {
+    if (!SDL_AtomicGet(&manager->tearing_down)) {
         app_run_on_main_sync(manager->app, session_connected_main, &ec);
     }
     if (manager->app->settings->enable_input) {
@@ -438,7 +447,7 @@ static void session_disconnected(IHS_Session *session, void *context) {
             .value1 = requested
     };
     // See session_connected: don't block on the main thread while shutting down.
-    if (!manager->tearing_down) {
+    if (!SDL_AtomicGet(&manager->tearing_down)) {
         app_run_on_main_sync(manager->app, session_disconnected_main, &ec);
     }
 }
@@ -746,13 +755,6 @@ static void cursor_image_main(app_t *app, void *context) {
                     }
                 }
                 cursor_entry_remove_at(manager, victim);
-            }
-            if (manager->cursor_id != 0 && cursor_entry_index(manager, manager->cursor_id) < 0) {
-                // The selected cursor is gone: fall back to the system pointer.
-                manager->cursor_id = 0;
-                if (manager->cursor_visible) {
-                    SDL_SetCursor(SDL_GetDefaultCursor());
-                }
             }
             entry = array_list_add(manager->cursors, -1);
             if (entry != NULL) {
