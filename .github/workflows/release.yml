@@ -70,6 +70,18 @@ jobs:
           tar xzf arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz
           ./arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh
 
+      - name: Validate tag version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          # CMakeLists.txt feeds `git describe --tags` straight into
+          # project(VERSION ...), which only accepts major.minor.patch.
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag '$GITHUB_REF_NAME' must look like v<major>.<minor>.<patch>"
+            exit 1
+          fi
+          echo "Building version $version"
+
       - name: Locate toolchain file
         run: |
           toolchain_file=$(find /tmp/arm-webos-linux-gnueabi_sdk-buildroot \
