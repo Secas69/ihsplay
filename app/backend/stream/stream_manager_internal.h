@@ -28,4 +28,10 @@ struct stream_manager_t {
     int viewport_width, viewport_height;
     int capture_width, capture_height;
     int overlay_height;
+
+    // Cursor images sent by the host (main thread only)
+    array_list_t *cursors;
+    SDL_Cursor *blank_cursor;
+    uint64_t cursor_id;
+    bool cursor_visible;
 };
