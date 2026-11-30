@@ -59,8 +59,6 @@ static void cursor_image_main(app_t *app, void *context);
 
 static void cursor_delete_main(app_t *app, void *context);
 
-static bool cursor_id_known(stream_manager_t *manager, uint64_t id);
-
 static bool cursor_id_known_locked(stream_manager_t *manager, uint64_t id);
 
 static void cursor_ids_forget_locked(stream_manager_t *manager, uint64_t id);
@@ -680,13 +678,6 @@ static void cursor_ids_forget_locked(stream_manager_t *manager, uint64_t id) {
     }
 }
 
-static bool cursor_id_known(stream_manager_t *manager, uint64_t id) {
-    SDL_LockMutex(manager->cursor_mutex);
-    bool known = cursor_id_known_locked(manager, id);
-    SDL_UnlockMutex(manager->cursor_mutex);
-    return known;
-}
-
 static void cursor_ids_remember(stream_manager_t *manager, uint64_t id) {
     SDL_LockMutex(manager->cursor_mutex);
     bool known = false;
@@ -845,7 +836,9 @@ static void cursor_image_main(app_t *app, void *context) {
         } else {
             // Keep the cache bounded: a host that never deletes cursors must not
             // grow it without limit. Never evict the cursor that is in use or the
-            // one whose select is still queued.
+            // one whose select is still queued. The mutex is held because
+            // cursor_pending_id and the id mirror are touched by the session thread.
+            SDL_LockMutex(manager->cursor_mutex);
             while (array_list_size(manager->cursors) >= CURSOR_IDS_MAX) {
                 int victim = -1;
                 for (int i = 0, j = array_list_size(manager->cursors); i < j; ++i) {
@@ -861,7 +854,7 @@ static void cursor_image_main(app_t *app, void *context) {
                 }
                 cursor_entry_t *oldest = array_list_get(manager->cursors, victim);
                 if (oldest != NULL) {
-                    cursor_ids_forget(manager, oldest->id);
+                    cursor_ids_forget_locked(manager, oldest->id);
                     if (oldest->cursor != NULL) {
                         SDL_FreeCursor(oldest->cursor);
                         oldest->cursor = NULL;
@@ -869,6 +862,7 @@ static void cursor_image_main(app_t *app, void *context) {
                 }
                 cursor_entry_remove_at(manager, victim);
             }
+            SDL_UnlockMutex(manager->cursor_mutex);
             entry = array_list_add(manager->cursors, -1);
             if (entry != NULL) {
                 entry->id = ctx->id;
@@ -878,7 +872,6 @@ static void cursor_image_main(app_t *app, void *context) {
             }
         }
         if (entry != NULL) {
-            cursor_ids_remember(manager, ctx->id);
             sdl_stored = true;
             commons_log_info("StreamManager", "Cursor image %llu ready: %dx%d", (unsigned long long) ctx->id,
                              ctx->width, ctx->height);
@@ -900,11 +893,17 @@ static void cursor_image_main(app_t *app, void *context) {
         cursor_ids_forget_locked(manager, evicted_id);
     }
     SDL_UnlockMutex(manager->cursor_mutex);
-    if (overlay_stored && !sdl_stored) {
-        // SDL could not build a cursor but the overlay has the image: answer
-        // setCursor with "known" instead of re-requesting it every time.
+#ifdef __WEBOS__
+    // On webOS only the overlay can draw the cursor, so an id is only "known"
+    // when the overlay really stored the image.
+    if (overlay_stored) {
         cursor_ids_remember(manager, ctx->id);
     }
+#else
+    if (sdl_stored || overlay_stored) {
+        cursor_ids_remember(manager, ctx->id);
+    }
+#endif
     if (manager->cursor_visible && manager->cursor_id == ctx->id) {
         cursor_apply_main(app, manager);
     }
