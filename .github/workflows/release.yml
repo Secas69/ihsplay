@@ -12,6 +12,10 @@ permissions:
 
 env:
   BUILD_TYPE: Release
+  # opus is built from source and its CMakeLists declares a minimum version
+  # below 3.5, which CMake 4.x rejects. The environment variable is inherited
+  # by all ExternalProject sub-builds.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   build-webos:
@@ -25,7 +29,10 @@ jobs:
           submodules: recursive
 
       - name: Install host dependencies
-        run: sudo apt-get update -qq && sudo apt-get -y -qq install jq
+        run: |
+          sudo apt-get update -qq && sudo apt-get -y -qq install jq
+          cmake --version | head -1
+          cpack --version | head -1
 
       - name: Download webOS packaging tool
         uses: robinraju/release-downloader@v1.9
