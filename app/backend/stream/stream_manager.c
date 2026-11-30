@@ -490,7 +490,7 @@ static void session_show_cursor(IHS_Session *session, float x, float y, void *co
     ctx->manager = manager;
     ctx->x = x;
     ctx->y = y;
-    ctx->epoch = manager->cursor_epoch;
+    ctx->epoch = SDL_AtomicGet(&manager->cursor_epoch);
     app_run_on_main(manager->app, cursor_show_main, ctx);
 }
 
@@ -505,7 +505,7 @@ static void session_hide_cursor(IHS_Session *session, void *context) {
         return;
     }
     ctx->manager = manager;
-    ctx->epoch = manager->cursor_epoch;
+    ctx->epoch = SDL_AtomicGet(&manager->cursor_epoch);
     app_run_on_main(manager->app, cursor_hide_main, ctx);
 }
 
@@ -518,13 +518,20 @@ static bool session_set_cursor(IHS_Session *session, uint64_t cursorId, void *co
     // Answered from a mutex protected mirror of the cached ids, so this never
     // blocks the session thread on the main thread.
     bool known = cursor_id_known(manager, cursorId);
+    if (known) {
+        // Protect the id until the queued select ran: the overlay must not evict
+        // an image it just told the host it has.
+        SDL_LockMutex(manager->cursor_mutex);
+        manager->cursor_pending_id = cursorId;
+        SDL_UnlockMutex(manager->cursor_mutex);
+    }
     cursor_set_ctx_t *ctx = calloc(1, sizeof(cursor_set_ctx_t));
     if (ctx == NULL) {
         return known;
     }
     ctx->manager = manager;
     ctx->id = cursorId;
-    ctx->epoch = manager->cursor_epoch;
+    ctx->epoch = SDL_AtomicGet(&manager->cursor_epoch);
     app_run_on_main(manager->app, cursor_select_main, ctx);
     // Returning false makes the library request the image from the host.
     return known;
@@ -545,7 +552,7 @@ static bool session_delete_cursor(IHS_Session *session, uint64_t cursorId, void 
     }
     ctx->manager = manager;
     ctx->id = cursorId;
-    ctx->epoch = manager->cursor_epoch;
+    ctx->epoch = SDL_AtomicGet(&manager->cursor_epoch);
     app_run_on_main(manager->app, cursor_delete_main, ctx);
     return true;
 }
@@ -581,7 +588,7 @@ static void session_cursor_image(IHS_Session *session, const IHS_StreamInputCurs
     memcpy(ctx->pixels, image->image, pixel_size);
     ctx->manager = manager;
     ctx->id = image->cursorId;
-    ctx->epoch = manager->cursor_epoch;
+    ctx->epoch = SDL_AtomicGet(&manager->cursor_epoch);
     ctx->width = image->width;
     ctx->height = image->height;
     ctx->hot_x = image->hotX;
@@ -756,7 +763,7 @@ void stream_manager_cursor_local_position(stream_manager_t *manager, int x, int 
 static void cursor_show_main(app_t *app, void *context) {
     cursor_show_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
-    if (ctx->epoch == manager->cursor_epoch) {
+    if (ctx->epoch == SDL_AtomicGet(&manager->cursor_epoch)) {
         stream_cursor_host_position(manager, ctx->x, ctx->y);
         manager->cursor_visible = true;
         session_cursor_set_visible(manager->cursor_overlay, true);
@@ -768,7 +775,7 @@ static void cursor_show_main(app_t *app, void *context) {
 static void cursor_hide_main(app_t *app, void *context) {
     cursor_show_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
-    if (ctx->epoch == manager->cursor_epoch) {
+    if (ctx->epoch == SDL_AtomicGet(&manager->cursor_epoch)) {
         manager->cursor_visible = false;
         session_cursor_set_visible(manager->cursor_overlay, false);
         cursor_apply_main(app, manager);
@@ -779,18 +786,23 @@ static void cursor_hide_main(app_t *app, void *context) {
 static void cursor_select_main(app_t *app, void *context) {
     cursor_set_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
-    if (ctx->epoch == manager->cursor_epoch) {
+    if (ctx->epoch == SDL_AtomicGet(&manager->cursor_epoch)) {
         manager->cursor_id = ctx->id;
         session_cursor_select(manager->cursor_overlay, ctx->id);
         cursor_apply_main(app, manager);
     }
+    SDL_LockMutex(manager->cursor_mutex);
+    if (manager->cursor_pending_id == ctx->id) {
+        manager->cursor_pending_id = 0;
+    }
+    SDL_UnlockMutex(manager->cursor_mutex);
     free(ctx);
 }
 
 static void cursor_image_main(app_t *app, void *context) {
     cursor_image_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
-    if (manager->cursors == NULL || ctx->epoch != manager->cursor_epoch) {
+    if (manager->cursors == NULL || ctx->epoch != SDL_AtomicGet(&manager->cursor_epoch)) {
         free(ctx->pixels);
         free(ctx);
         return;
@@ -858,6 +870,10 @@ static void cursor_image_main(app_t *app, void *context) {
     }
     // The overlay needs the image even when SDL cannot create a cursor: on webOS the
     // SDL cursor is never rendered, the overlay is what makes it visible.
+    SDL_LockMutex(manager->cursor_mutex);
+    uint64_t pending_id = manager->cursor_pending_id;
+    SDL_UnlockMutex(manager->cursor_mutex);
+    session_cursor_set_protect_id(manager->cursor_overlay, pending_id);
     uint64_t evicted_id = 0;
     bool overlay_stored = session_cursor_set_image(manager->cursor_overlay, ctx->id, ctx->pixels, ctx->width,
                                                   ctx->height, ctx->hot_x, ctx->hot_y, &evicted_id);
@@ -881,7 +897,7 @@ static void cursor_image_main(app_t *app, void *context) {
 static void cursor_delete_main(app_t *app, void *context) {
     cursor_delete_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
-    if (manager->cursors != NULL && ctx->epoch == manager->cursor_epoch) {
+    if (manager->cursors != NULL && ctx->epoch == SDL_AtomicGet(&manager->cursor_epoch)) {
         int index = cursor_entry_index(manager, ctx->id);
         if (index >= 0) {
             cursor_entry_t *entry = array_list_get(manager->cursors, index);
@@ -922,10 +938,13 @@ static void cursors_reset(stream_manager_t *manager) {
         manager->blank_cursor = NULL;
     }
     session_cursor_reset(manager->cursor_overlay);
-    manager->cursor_epoch += 1;
     if (manager->cursor_mutex != NULL) {
         SDL_LockMutex(manager->cursor_mutex);
         manager->cursor_ids_count = 0;
+        manager->cursor_pending_id = 0;
+        // Publish the new epoch only after the mirror is empty, so a callback
+        // cannot capture the new epoch with the old mirror.
+        SDL_AtomicSet(&manager->cursor_epoch, SDL_AtomicGet(&manager->cursor_epoch) + 1);
         SDL_UnlockMutex(manager->cursor_mutex);
     }
     manager->cursor_id = 0;

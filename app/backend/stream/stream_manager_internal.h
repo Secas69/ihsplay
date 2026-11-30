@@ -37,7 +37,10 @@ struct stream_manager_t {
     session_cursor_t *cursor_overlay;
     // Bumped whenever the cursor state is reset, so queued actions of a finished
     // session cannot resurrect a cursor.
-    uint32_t cursor_epoch;
+    SDL_atomic_t cursor_epoch;
+    // Id reported as known whose select action is still queued (guarded by
+    // cursor_mutex)
+    uint64_t cursor_pending_id;
 
     int viewport_width, viewport_height;
     int capture_width, capture_height;

@@ -32,6 +32,9 @@ bool session_cursor_set_image(session_cursor_t *cursor, uint64_t id, const uint8
 /** Selects which stored cursor image is displayed. */
 void session_cursor_select(session_cursor_t *cursor, uint64_t id);
 
+/** Marks an id that must not be evicted (reported as known, select still queued). */
+void session_cursor_set_protect_id(session_cursor_t *cursor, uint64_t id);
+
 void session_cursor_delete(session_cursor_t *cursor, uint64_t id);
 
 /** Visibility as requested by the host. */

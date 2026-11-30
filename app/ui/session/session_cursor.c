@@ -33,6 +33,9 @@ struct session_cursor_t {
     int image_count;
     retired_dsc_t *retired;
     uint64_t selected_id;
+    // Cursor that was already reported as "known" to the host but whose select
+    // action has not run yet; it must not be evicted in that window.
+    uint64_t protect_id;
     bool visible;
     float scale;
     int x, y;
@@ -58,7 +61,9 @@ static void cursor_dsc_retire(session_cursor_t *cursor, lv_img_dsc_t *dsc) {
     }
     retired_dsc_t *node = calloc(1, sizeof(retired_dsc_t));
     if (node == NULL) {
-        free(dsc);
+        // Leak the descriptor on purpose: its address may still key a cached SDL
+        // texture, so it must not be recycled by the allocator.
+        commons_log_warn("SessionCursor", "Can't retire a cursor descriptor, leaking %zu bytes", sizeof(lv_img_dsc_t));
         return;
     }
     node->dsc = dsc;
@@ -187,10 +192,11 @@ bool session_cursor_set_image(session_cursor_t *cursor, uint64_t id, const uint8
             slot = cursor->image_count;
             cursor->image_count += 1;
         } else {
-            // Drop an image that is not displayed. The id is reported back so the
-            // stream manager can forget it and the host resends it when needed.
+            // Drop an image that is neither displayed nor about to be selected.
+            // The id is reported back so the stream manager can forget it and the
+            // host resends it when needed.
             for (int i = 0; i < cursor->image_count; ++i) {
-                if (cursor->images[i].id != cursor->selected_id) {
+                if (cursor->images[i].id != cursor->selected_id && cursor->images[i].id != cursor->protect_id) {
                     slot = i;
                     break;
                 }
@@ -228,6 +234,13 @@ void session_cursor_select(session_cursor_t *cursor, uint64_t id) {
     }
     cursor->selected_id = id;
     cursor_apply(cursor);
+}
+
+void session_cursor_set_protect_id(session_cursor_t *cursor, uint64_t id) {
+    if (cursor == NULL) {
+        return;
+    }
+    cursor->protect_id = id;
 }
 
 void session_cursor_delete(session_cursor_t *cursor, uint64_t id) {
@@ -288,6 +301,7 @@ void session_cursor_reset(session_cursor_t *cursor) {
     }
     cursor->image_count = 0;
     cursor->selected_id = 0;
+    cursor->protect_id = 0;
     cursor->visible = false;
     cursor->scale = 1.0f;
     cursor->x = 0;
