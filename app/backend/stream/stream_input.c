@@ -75,6 +75,9 @@ bool stream_input_handle_mouse_event(stream_manager_t *manager, const SDL_Event 
                 float x, y;
                 stream_input_map_to_capture(manager, event->motion.x, event->motion.y, &x, &y);
                 IHS_SessionSendMousePosition(manager->session, x, y);
+                // Keep the drawn host cursor under the local pointer, since the
+                // Magic Remote is what moves it while streaming.
+                stream_manager_cursor_local_position(manager, event->motion.x, event->motion.y);
             }
             return true;
         }

@@ -52,4 +52,10 @@ bool stream_manager_set_overlay_opened(stream_manager_t *manager, bool opened);
 
 void stream_manager_set_capture_size(stream_manager_t *manager, int width, int height);
 
+/**
+ * Moves the drawn host cursor to the local pointer position (viewport pixels).
+ * Used when the Magic Remote moves the pointer, the host only reports its own.
+ */
+void stream_manager_cursor_local_position(stream_manager_t *manager, int x, int y);
+
 bool stream_manager_is_active(const stream_manager_t *manager);

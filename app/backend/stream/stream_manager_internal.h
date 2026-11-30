@@ -2,6 +2,7 @@
 
 #include "stream_manager.h"
 #include "stream_media.h"
+#include "ui/session/session_cursor.h"
 
 #include "array_list.h"
 
@@ -31,6 +32,9 @@ struct stream_manager_t {
     bool requested_disconnect;
     bool session_destroyed;
     SDL_atomic_t tearing_down;
+
+    // Overlay object that draws the host cursor into the app surface (webOS only)
+    session_cursor_t *cursor_overlay;
 
     int viewport_width, viewport_height;
     int capture_width, capture_height;

@@ -6,6 +6,7 @@
 
 #include "app.h"
 #include "ui/app_ui.h"
+#include "ui/session/session_cursor.h"
 #include "util/listeners_list.h"
 
 #include "ihslib/hid/sdl.h"
@@ -72,6 +73,10 @@ static void discard_queued_cursor_actions(void);
 
 static void cursor_entry_remove_at(stream_manager_t *manager, int index);
 
+static float stream_cursor_scale(const stream_manager_t *manager);
+
+static void stream_cursor_host_position(stream_manager_t *manager, float x, float y);
+
 static void controller_back_pressed(stream_manager_t *manager);
 
 static void controller_back_released(stream_manager_t *manager);
@@ -119,6 +124,12 @@ typedef struct cursor_delete_ctx_t {
     uint64_t id;
 } cursor_delete_ctx_t;
 
+typedef struct cursor_show_ctx_t {
+    stream_manager_t *manager;
+    float x;
+    float y;
+} cursor_show_ctx_t;
+
 static const IHS_StreamSessionCallbacks session_callbacks = {
         .initialized = session_initialized,
         .configuring = session_configuring,
@@ -143,6 +154,11 @@ stream_manager_t *stream_manager_create(app_t *app) {
     manager->cursors = array_list_create(sizeof(cursor_entry_t), 8);
     manager->cursor_mutex = SDL_CreateMutex();
     manager->cursor_visible = true;
+#ifdef __WEBOS__
+    // SDL cursors are not rendered by the webOS SDL backend, so the host cursor is
+    // drawn into the app surface instead.
+    manager->cursor_overlay = session_cursor_create();
+#endif
     return manager;
 }
 
@@ -176,6 +192,7 @@ void stream_manager_destroy(stream_manager_t *manager) {
         }
     }
     listeners_list_destroy(manager->listeners);
+    session_cursor_destroy(manager->cursor_overlay);
     cursors_destroy(manager);
     free(manager);
 }
@@ -208,7 +225,7 @@ static void discard_queued_cursor_actions(void) {
                 free(ctx->pixels);
                 free(ctx);
             }
-        } else if (action == cursor_select_main || action == cursor_delete_main) {
+        } else if (action == cursor_select_main || action == cursor_delete_main || action == cursor_show_main) {
             free(data);
         }
     }
@@ -382,7 +399,6 @@ void stream_manager_set_capture_size(stream_manager_t *manager, int width, int h
     manager->capture_width = width;
     manager->capture_height = height;
 }
-
 bool stream_manager_is_active(const stream_manager_t *manager) {
     return manager->state == STREAM_MANAGER_STATE_STREAMING;
 }
@@ -454,16 +470,21 @@ static void session_disconnected(IHS_Session *session, void *context) {
 
 static void session_show_cursor(IHS_Session *session, float x, float y, void *context) {
     (void) session;
-    (void) x;
-    (void) y;
     stream_manager_t *manager = (stream_manager_t *) context;
     if (manager->cursor_mutex == NULL) {
         return;
     }
-    // The position is deliberately ignored: on webOS the pointer is absolute, the
-    // app forwards its own pointer position to the host, so only the cursor image
-    // has to be taken from the host.
-    app_run_on_main(manager->app, cursor_show_main, manager);
+    // The host tells where its cursor is and that it is visible. That is what has
+    // to be drawn: webOS renders no SDL cursor, and moving the PC's mouse does not
+    // move the local pointer either.
+    cursor_show_ctx_t *ctx = calloc(1, sizeof(cursor_show_ctx_t));
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->manager = manager;
+    ctx->x = x;
+    ctx->y = y;
+    app_run_on_main(manager->app, cursor_show_main, ctx);
 }
 
 static void session_hide_cursor(IHS_Session *session, void *context) {
@@ -683,15 +704,53 @@ static void cursor_apply_main(app_t *app, void *context) {
     SDL_SetCursor(SDL_GetDefaultCursor());
 }
 
+static float stream_cursor_scale(const stream_manager_t *manager) {
+    if (manager->capture_width <= 0 || manager->capture_height <= 0 || manager->viewport_width <= 0 ||
+        manager->viewport_height <= 0) {
+        return 1.0f;
+    }
+    return SDL_min((float) manager->viewport_width / (float) manager->capture_width,
+                   (float) manager->viewport_height / (float) manager->capture_height);
+}
+
+static void stream_cursor_host_position(stream_manager_t *manager, float x, float y) {
+    if (manager->cursor_overlay == NULL) {
+        return;
+    }
+    float scale = stream_cursor_scale(manager);
+    session_cursor_set_scale(manager->cursor_overlay, scale);
+    if (manager->capture_width <= 0 || manager->capture_height <= 0) {
+        return;
+    }
+    float dst_w = (float) manager->capture_width * scale, dst_h = (float) manager->capture_height * scale;
+    int offset_x = (int) (((float) manager->viewport_width - dst_w) / 2.0f);
+    int offset_y = (int) (((float) manager->viewport_height - dst_h) / 2.0f);
+    session_cursor_set_position(manager->cursor_overlay, offset_x + (int) (dst_w * x),
+                                offset_y + (int) (dst_h * y));
+}
+
+void stream_manager_cursor_local_position(stream_manager_t *manager, int x, int y) {
+    if (manager->cursor_overlay == NULL) {
+        return;
+    }
+    session_cursor_set_scale(manager->cursor_overlay, stream_cursor_scale(manager));
+    session_cursor_set_position(manager->cursor_overlay, x, y);
+}
+
 static void cursor_show_main(app_t *app, void *context) {
-    stream_manager_t *manager = context;
+    cursor_show_ctx_t *ctx = context;
+    stream_manager_t *manager = ctx->manager;
     manager->cursor_visible = true;
+    session_cursor_set_visible(manager->cursor_overlay, true);
+    stream_cursor_host_position(manager, ctx->x, ctx->y);
     cursor_apply_main(app, manager);
+    free(ctx);
 }
 
 static void cursor_hide_main(app_t *app, void *context) {
     stream_manager_t *manager = context;
     manager->cursor_visible = false;
+    session_cursor_set_visible(manager->cursor_overlay, false);
     cursor_apply_main(app, manager);
 }
 
@@ -699,6 +758,7 @@ static void cursor_select_main(app_t *app, void *context) {
     cursor_set_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
     manager->cursor_id = ctx->id;
+    session_cursor_select(manager->cursor_overlay, ctx->id);
     cursor_apply_main(app, manager);
     free(ctx);
 }
@@ -766,6 +826,8 @@ static void cursor_image_main(app_t *app, void *context) {
         }
         if (entry != NULL) {
             cursor_ids_remember(manager, ctx->id);
+            session_cursor_set_image(manager->cursor_overlay, ctx->id, ctx->pixels, ctx->width, ctx->height,
+                                     ctx->hot_x, ctx->hot_y);
             commons_log_info("StreamManager", "Cursor image %llu ready: %dx%d", (unsigned long long) ctx->id,
                              ctx->width, ctx->height);
         }
@@ -791,6 +853,7 @@ static void cursor_delete_main(app_t *app, void *context) {
             cursor_entry_remove_at(manager, index);
         }
         cursor_ids_forget(manager, ctx->id);
+        session_cursor_delete(manager->cursor_overlay, ctx->id);
         if (manager->cursor_id == ctx->id) {
             manager->cursor_id = 0;
             cursor_apply_main(app, manager);
@@ -819,6 +882,7 @@ static void cursors_reset(stream_manager_t *manager) {
         SDL_FreeCursor(manager->blank_cursor);
         manager->blank_cursor = NULL;
     }
+    session_cursor_reset(manager->cursor_overlay);
     if (manager->cursor_mutex != NULL) {
         SDL_LockMutex(manager->cursor_mutex);
         manager->cursor_ids_count = 0;
