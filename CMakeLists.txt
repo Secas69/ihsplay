@@ -1,22 +1,27 @@
 cmake_minimum_required(VERSION 3.16)
 
-execute_process(COMMAND git describe --tags --abbrev=0 --match "v[0-9]*" WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        OUTPUT_VARIABLE IHSPLAY_VERSION ERROR_QUIET)
-if (IHSPLAY_VERSION)
-    string(STRIP "${IHSPLAY_VERSION}" IHSPLAY_VERSION)
-    # Only accept tags that really carry a numeric version: the repository also has
-    # moving tags like "test-latest", which must never end up in project(VERSION).
-    if (IHSPLAY_VERSION MATCHES "^v?([0-9]+\\.[0-9]+\\.[0-9]+)")
-        set(IHSPLAY_VERSION "${CMAKE_MATCH_1}")
+# Empty means: derive the version from the newest v<digit>* tag. The test variant
+# passes an explicit build number, because ares-package names the ipk after the
+# version in appinfo.json.
+set(IHSPLAY_VERSION "" CACHE STRING "Version override; empty derives it from the newest v* tag")
+if (NOT IHSPLAY_VERSION)
+    execute_process(COMMAND git describe --tags --abbrev=0 --match "v[0-9]*" WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+            OUTPUT_VARIABLE IHSPLAY_VERSION ERROR_QUIET)
+    if (IHSPLAY_VERSION)
+        string(STRIP "${IHSPLAY_VERSION}" IHSPLAY_VERSION)
+        # Only accept tags that really carry a numeric version: the repository also
+        # has moving tags like "test-latest", which must never reach project(VERSION).
+        if (IHSPLAY_VERSION MATCHES "^v?([0-9]+\.[0-9]+\.[0-9]+)")
+            set(IHSPLAY_VERSION "${CMAKE_MATCH_1}")
+        else ()
+            set(IHSPLAY_VERSION "0.0.0")
+        endif ()
     else ()
         set(IHSPLAY_VERSION "0.0.0")
     endif ()
-else ()
-    set(IHSPLAY_VERSION "0.0.0")
 endif ()
 
-# Version written into appinfo.json. The test variant overrides it with a build
-# number so Homebrew Channel offers an update after every rebuild.
+# Version written into appinfo.json.
 set(IHSPLAY_APP_VERSION "${IHSPLAY_VERSION}" CACHE STRING "Version shown by webOS")
 
 project(ihsplay VERSION ${IHSPLAY_VERSION} LANGUAGES C)

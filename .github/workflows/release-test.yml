@@ -79,11 +79,13 @@ jobs:
       - name: Build ipk (test variant)
         run: |
           # A build number keeps the version moving so Homebrew Channel offers an
-          # update after every rebuild.
+          # update after every rebuild. ares-package names the ipk after the
+          # version in appinfo.json, so the override has to go into the project
+          # version, not only into appinfo.json.
           ./tools/webos/easy_build.sh \
             -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
             -DIHSPLAY_TEST_VARIANT=ON \
-            -DIHSPLAY_APP_VERSION="0.0.${GITHUB_RUN_NUMBER}"
+            -DIHSPLAY_VERSION="0.0.${GITHUB_RUN_NUMBER}"
 
       - name: Verify ipk
         continue-on-error: true
