@@ -1,12 +1,13 @@
 #include "session_cursor.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lvgl.h"
 #include "logging.h"
 
-#define SESSION_CURSOR_MAX_IMAGES 16
+#define SESSION_CURSOR_MAX_IMAGES 64
 #define SESSION_CURSOR_MIN_ZOOM 8
 #define SESSION_CURSOR_MAX_ZOOM 2048
 
@@ -54,6 +55,14 @@ static void cursor_apply(session_cursor_t *cursor) {
         lv_obj_add_flag(cursor->img, LV_OBJ_FLAG_HIDDEN);
         return;
     }
+    // The cache reorders entries, so the widget's source has to be re-synced; a
+    // lv_img stores a pointer into the descriptor, not a copy.
+    if (lv_img_get_src(cursor->img) != &image->dsc) {
+        lv_img_set_src(cursor->img, &image->dsc);
+        // lv_img_set_src resets the pivot to the image centre, which would
+        // displace a zoomed cursor.
+        lv_img_set_pivot(cursor->img, 0, 0);
+    }
     float scale = cursor->scale > 0.0f ? cursor->scale : 1.0f;
     int zoom = (int) (scale * 256.0f);
     if (zoom < SESSION_CURSOR_MIN_ZOOM) {
@@ -62,8 +71,11 @@ static void cursor_apply(session_cursor_t *cursor) {
         zoom = SESSION_CURSOR_MAX_ZOOM;
     }
     lv_img_set_zoom(cursor->img, (uint16_t) zoom);
-    lv_obj_set_pos(cursor->img, (lv_coord_t) (cursor->x - (int) (image->hot_x * scale)),
-                   (lv_coord_t) (cursor->y - (int) (image->hot_y * scale)));
+    // Use the zoom that is actually applied, so hotspot and image agree.
+    float effective = (float) zoom / 256.0f;
+    int hot_x = (int) lroundf((float) image->hot_x * effective);
+    int hot_y = (int) lroundf((float) image->hot_y * effective);
+    lv_obj_set_pos(cursor->img, (lv_coord_t) (cursor->x - hot_x), (lv_coord_t) (cursor->y - hot_y));
     lv_obj_clear_flag(cursor->img, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -81,6 +93,7 @@ session_cursor_t *session_cursor_create(void) {
     lv_obj_add_flag(cursor->img, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(cursor->img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_img_opa(cursor->img, LV_OPA_COVER, 0);
+    lv_img_set_pivot(cursor->img, 0, 0);
     return cursor;
 }
 
@@ -100,24 +113,10 @@ void session_cursor_destroy(session_cursor_t *cursor) {
 
 void session_cursor_set_image(session_cursor_t *cursor, uint64_t id, const uint8_t *argb, int width, int height,
                               int hot_x, int hot_y) {
-    if (cursor == NULL || argb == NULL || width <= 0 || height <= 0) {
+    if (cursor == NULL || argb == NULL || id == 0 || width <= 0 || height <= 0) {
         return;
     }
     size_t data_size = (size_t) width * (size_t) height * sizeof(lv_color32_t);
-    cursor_image_t *image = cursor_image_for_id(cursor, id);
-    if (image == NULL) {
-        if (cursor->image_count >= SESSION_CURSOR_MAX_IMAGES) {
-            // Drop the oldest image; the id mirror in the stream manager makes the
-            // host send it again if it is needed.
-            cursor_image_free(&cursor->images[0]);
-            memmove(&cursor->images[0], &cursor->images[1],
-                    sizeof(cursor_image_t) * (SESSION_CURSOR_MAX_IMAGES - 1));
-            cursor->image_count -= 1;
-        }
-        image = &cursor->images[cursor->image_count];
-        memset(image, 0, sizeof(cursor_image_t));
-        cursor->image_count += 1;
-    }
     lv_color32_t *pixels = malloc(data_size);
     if (pixels == NULL) {
         commons_log_warn("SessionCursor", "Out of memory for a %dx%d cursor", width, height);
@@ -126,11 +125,40 @@ void session_cursor_set_image(session_cursor_t *cursor, uint64_t id, const uint8
     // Steam sends 32-bit ARGB; in memory that already is B, G, R, A, which is the
     // layout of lv_color32_t on little endian targets like webOS.
     memcpy(pixels, argb, data_size);
+
+    int slot = -1;
+    for (int i = 0; i < cursor->image_count; ++i) {
+        if (cursor->images[i].id == id) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        if (cursor->image_count < SESSION_CURSOR_MAX_IMAGES) {
+            slot = cursor->image_count;
+            cursor->image_count += 1;
+        } else {
+            // Drop the oldest image that is not displayed; CURSOR_IDS_MAX in the
+            // stream manager matches this cap, so a dropped id is re-requested.
+            for (int i = 0; i < cursor->image_count; ++i) {
+                if (cursor->images[i].id != cursor->selected_id) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                free(pixels);
+                return;
+            }
+            cursor_image_free(&cursor->images[slot]);
+        }
+    }
+    cursor_image_t *image = &cursor->images[slot];
     free(image->pixels);
     image->pixels = pixels;
     image->id = id;
-    image->hot_x = hot_x;
-    image->hot_y = hot_y;
+    image->hot_x = hot_x < 0 ? 0 : (hot_x >= width ? width - 1 : hot_x);
+    image->hot_y = hot_y < 0 ? 0 : (hot_y >= height ? height - 1 : hot_y);
     image->dsc.header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA;
     image->dsc.header.always_zero = 0;
     image->dsc.header.reserved = 0;
@@ -139,7 +167,6 @@ void session_cursor_set_image(session_cursor_t *cursor, uint64_t id, const uint8
     image->dsc.data_size = (uint32_t) data_size;
     image->dsc.data = (const uint8_t *) pixels;
     if (cursor->selected_id == id) {
-        lv_img_set_src(cursor->img, &image->dsc);
         cursor_apply(cursor);
     }
     commons_log_info("SessionCursor", "Cursor %llu image stored: %dx%d", (unsigned long long) id, width, height);
@@ -150,10 +177,6 @@ void session_cursor_select(session_cursor_t *cursor, uint64_t id) {
         return;
     }
     cursor->selected_id = id;
-    cursor_image_t *image = cursor_image_for_id(cursor, id);
-    if (image != NULL) {
-        lv_img_set_src(cursor->img, &image->dsc);
-    }
     cursor_apply(cursor);
 }
 
@@ -209,12 +232,14 @@ void session_cursor_reset(session_cursor_t *cursor) {
     if (cursor == NULL) {
         return;
     }
+    lv_obj_add_flag(cursor->img, LV_OBJ_FLAG_HIDDEN);
     for (int i = 0; i < cursor->image_count; ++i) {
         cursor_image_free(&cursor->images[i]);
     }
     cursor->image_count = 0;
     cursor->selected_id = 0;
     cursor->visible = false;
-    lv_img_set_src(cursor->img, NULL);
-    cursor_apply(cursor);
+    cursor->scale = 1.0f;
+    cursor->x = 0;
+    cursor->y = 0;
 }

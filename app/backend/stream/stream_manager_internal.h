@@ -35,6 +35,9 @@ struct stream_manager_t {
 
     // Overlay object that draws the host cursor into the app surface (webOS only)
     session_cursor_t *cursor_overlay;
+    // Bumped whenever the cursor state is reset, so queued actions of a finished
+    // session cannot resurrect a cursor.
+    uint32_t cursor_epoch;
 
     int viewport_width, viewport_height;
     int capture_width, capture_height;
