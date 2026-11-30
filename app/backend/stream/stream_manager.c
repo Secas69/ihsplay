@@ -52,11 +52,17 @@ static void cursor_show_main(app_t *app, void *context);
 
 static void cursor_hide_main(app_t *app, void *context);
 
-static void cursor_set_main(app_t *app, void *context);
+static void cursor_select_main(app_t *app, void *context);
 
 static void cursor_image_main(app_t *app, void *context);
 
 static void cursor_delete_main(app_t *app, void *context);
+
+static bool cursor_id_known(stream_manager_t *manager, uint64_t id);
+
+static void cursor_ids_remember(stream_manager_t *manager, uint64_t id);
+
+static void cursor_ids_forget(stream_manager_t *manager, uint64_t id);
 
 static void destroy_session_main(app_t *app, void *context);
 
@@ -90,7 +96,6 @@ typedef struct cursor_entry_t {
 typedef struct cursor_set_ctx_t {
     stream_manager_t *manager;
     uint64_t id;
-    bool found;
 } cursor_set_ctx_t;
 
 typedef struct cursor_image_ctx_t {
@@ -130,6 +135,7 @@ stream_manager_t *stream_manager_create(app_t *app) {
     manager->app = app;
     manager->listeners = listeners_list_create();
     manager->cursors = array_list_create(sizeof(cursor_entry_t), 8);
+    manager->cursor_mutex = SDL_CreateMutex();
     manager->cursor_visible = true;
     return manager;
 }
@@ -380,44 +386,48 @@ static void session_show_cursor(IHS_Session *session, float x, float y, void *co
     (void) x;
     (void) y;
     stream_manager_t *manager = (stream_manager_t *) context;
-    if (manager->cursors == NULL) {
+    if (manager->cursor_mutex == NULL) {
         return;
     }
     // The position is deliberately ignored: on webOS the pointer is absolute, the
     // app forwards its own pointer position to the host, so only the cursor image
     // has to be taken from the host.
-    app_run_on_main_sync(manager->app, cursor_show_main, manager);
+    app_run_on_main(manager->app, cursor_show_main, manager);
 }
 
 static void session_hide_cursor(IHS_Session *session, void *context) {
     (void) session;
     stream_manager_t *manager = (stream_manager_t *) context;
-    if (manager->cursors == NULL) {
+    if (manager->cursor_mutex == NULL) {
         return;
     }
-    app_run_on_main_sync(manager->app, cursor_hide_main, manager);
+    app_run_on_main(manager->app, cursor_hide_main, manager);
 }
 
 static bool session_set_cursor(IHS_Session *session, uint64_t cursorId, void *context) {
     (void) session;
     stream_manager_t *manager = (stream_manager_t *) context;
-    if (manager->cursors == NULL) {
+    if (manager->cursor_mutex == NULL) {
         return false;
     }
-    cursor_set_ctx_t ctx = {
-            .manager = manager,
-            .id = cursorId,
-            .found = false,
-    };
-    app_run_on_main_sync(manager->app, cursor_set_main, &ctx);
+    // Answered from a mutex protected mirror of the cached ids, so this never
+    // blocks the session thread on the main thread.
+    bool known = cursor_id_known(manager, cursorId);
+    cursor_set_ctx_t *ctx = calloc(1, sizeof(cursor_set_ctx_t));
+    if (ctx == NULL) {
+        return known;
+    }
+    ctx->manager = manager;
+    ctx->id = cursorId;
+    app_run_on_main(manager->app, cursor_select_main, ctx);
     // Returning false makes the library request the image from the host.
-    return ctx.found;
+    return known;
 }
 
 static bool session_delete_cursor(IHS_Session *session, uint64_t cursorId, void *context) {
     (void) session;
     stream_manager_t *manager = (stream_manager_t *) context;
-    if (manager->cursors == NULL) {
+    if (manager->cursor_mutex == NULL) {
         return false;
     }
     cursor_delete_ctx_t *ctx = calloc(1, sizeof(cursor_delete_ctx_t));
@@ -433,12 +443,17 @@ static bool session_delete_cursor(IHS_Session *session, uint64_t cursorId, void 
 static void session_cursor_image(IHS_Session *session, const IHS_StreamInputCursorImage *image, void *context) {
     (void) session;
     stream_manager_t *manager = (stream_manager_t *) context;
-    if (manager->cursors == NULL || image == NULL || image->image == NULL || image->width <= 0 ||
-        image->height <= 0) {
+    if (manager->cursor_mutex == NULL || image == NULL || image->image == NULL) {
+        return;
+    }
+    if (image->width <= 0 || image->height <= 0 || image->width > CURSOR_MAX_DIMENSION ||
+        image->height > CURSOR_MAX_DIMENSION) {
+        commons_log_warn("StreamManager", "Ignoring cursor image with invalid size: %dx%d", image->width,
+                         image->height);
         return;
     }
     size_t pixel_size = (size_t) image->width * (size_t) image->height * 4u;
-    if (image->imageLen > 0 && image->imageLen < pixel_size) {
+    if (image->imageLen < pixel_size) {
         commons_log_warn("StreamManager", "Truncated cursor image: %zu < %zu", image->imageLen, pixel_size);
         return;
     }
@@ -460,7 +475,7 @@ static void session_cursor_image(IHS_Session *session, const IHS_StreamInputCurs
     ctx->height = image->height;
     ctx->hot_x = image->hotX;
     ctx->hot_y = image->hotY;
-    app_run_on_main_sync(manager->app, cursor_image_main, ctx);
+    app_run_on_main(manager->app, cursor_image_main, ctx);
 }
 
 static void session_connected_main(app_t *app, void *context) {
@@ -476,11 +491,12 @@ static void session_disconnected_main(app_t *app, void *context) {
     event_context_t *ec = context;
     stream_manager_t *manager = ec->manager;
     grab_mouse(manager, false);
+    // Hand the pointer back to the system instead of leaving the host's cursor
+    // (or the blank one) on screen after the stream ended.
+    cursors_reset(manager);
     listeners_list_notify(manager->listeners, stream_manager_listener_t, disconnected,
                           (const IHS_SessionInfo *) ec->arg1, ec->value1);
 }
-
-static void cursor_find_entry(stream_manager_t *manager, uint64_t id, cursor_entry_t **out);
 
 static SDL_Cursor *cursor_blank(stream_manager_t *manager) {
     if (manager->blank_cursor == NULL) {
@@ -492,21 +508,64 @@ static SDL_Cursor *cursor_blank(stream_manager_t *manager) {
     return manager->blank_cursor;
 }
 
-static cursor_entry_t *cursor_entry_for_id(stream_manager_t *manager, uint64_t id) {
-    cursor_entry_t *entry = NULL;
-    cursor_find_entry(manager, id, &entry);
-    return entry;
-}
-
-static void cursor_find_entry(stream_manager_t *manager, uint64_t id, cursor_entry_t **out) {
-    *out = NULL;
+static int cursor_entry_index(stream_manager_t *manager, uint64_t id) {
     for (int i = 0, j = array_list_size(manager->cursors); i < j; ++i) {
         cursor_entry_t *entry = array_list_get(manager->cursors, i);
         if (entry != NULL && entry->id == id) {
-            *out = entry;
-            return;
+            return i;
         }
     }
+    return -1;
+}
+
+// Mirror of the cached ids, readable from the session thread without blocking.
+static bool cursor_id_known(stream_manager_t *manager, uint64_t id) {
+    bool known = false;
+    SDL_LockMutex(manager->cursor_mutex);
+    for (int i = 0; i < manager->cursor_ids_count; ++i) {
+        if (manager->cursor_ids[i] == id) {
+            known = true;
+            break;
+        }
+    }
+    SDL_UnlockMutex(manager->cursor_mutex);
+    return known;
+}
+
+static void cursor_ids_remember(stream_manager_t *manager, uint64_t id) {
+    SDL_LockMutex(manager->cursor_mutex);
+    bool known = false;
+    for (int i = 0; i < manager->cursor_ids_count; ++i) {
+        if (manager->cursor_ids[i] == id) {
+            known = true;
+            break;
+        }
+    }
+    if (!known) {
+        if (manager->cursor_ids_count < CURSOR_IDS_MAX) {
+            manager->cursor_ids[manager->cursor_ids_count] = id;
+            manager->cursor_ids_count += 1;
+        } else {
+            // Drop the oldest id: the image stays cached, only the fast answer
+            // degrades to "ask the host again".
+            memmove(&manager->cursor_ids[0], &manager->cursor_ids[1],
+                    sizeof(manager->cursor_ids[0]) * (CURSOR_IDS_MAX - 1));
+            manager->cursor_ids[CURSOR_IDS_MAX - 1] = id;
+        }
+    }
+    SDL_UnlockMutex(manager->cursor_mutex);
+}
+
+static void cursor_ids_forget(stream_manager_t *manager, uint64_t id) {
+    SDL_LockMutex(manager->cursor_mutex);
+    for (int i = 0; i < manager->cursor_ids_count; ++i) {
+        if (manager->cursor_ids[i] == id) {
+            manager->cursor_ids[i] = manager->cursor_ids[manager->cursor_ids_count - 1];
+            manager->cursor_ids_count -= 1;
+            break;
+        }
+    }
+    SDL_UnlockMutex(manager->cursor_mutex);
 }
 
 static void cursor_apply_main(app_t *app, void *context) {
@@ -522,10 +581,15 @@ static void cursor_apply_main(app_t *app, void *context) {
         }
         return;
     }
-    cursor_entry_t *entry = cursor_entry_for_id(manager, manager->cursor_id);
-    if (entry != NULL && entry->cursor != NULL) {
-        SDL_SetCursor(entry->cursor);
+    int index = cursor_entry_index(manager, manager->cursor_id);
+    if (index >= 0) {
+        cursor_entry_t *entry = array_list_get(manager->cursors, index);
+        if (entry != NULL && entry->cursor != NULL) {
+            SDL_SetCursor(entry->cursor);
+            return;
+        }
     }
+    SDL_SetCursor(SDL_GetDefaultCursor());
 }
 
 static void cursor_show_main(app_t *app, void *context) {
@@ -540,20 +604,22 @@ static void cursor_hide_main(app_t *app, void *context) {
     cursor_apply_main(app, manager);
 }
 
-static void cursor_set_main(app_t *app, void *context) {
+static void cursor_select_main(app_t *app, void *context) {
     cursor_set_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
     manager->cursor_id = ctx->id;
-    cursor_entry_t *entry = cursor_entry_for_id(manager, ctx->id);
-    ctx->found = entry != NULL && entry->cursor != NULL;
-    if (ctx->found) {
-        cursor_apply_main(app, manager);
-    }
+    cursor_apply_main(app, manager);
+    free(ctx);
 }
 
 static void cursor_image_main(app_t *app, void *context) {
     cursor_image_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
+    if (manager->cursors == NULL) {
+        free(ctx->pixels);
+        free(ctx);
+        return;
+    }
     SDL_Surface *surface = SDL_CreateRGBSurfaceFrom(ctx->pixels, ctx->width, ctx->height, 32, ctx->width * 4,
                                                    0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
     SDL_Cursor *cursor = NULL;
@@ -562,23 +628,31 @@ static void cursor_image_main(app_t *app, void *context) {
         SDL_FreeSurface(surface);
     }
     if (cursor == NULL) {
+        // Not remembered, so the next setCursor makes the library request the
+        // image again instead of permanently showing nothing.
         commons_log_warn("StreamManager", "Can't create cursor %llu from host image: %s",
                          (unsigned long long) ctx->id, SDL_GetError());
     } else {
-        cursor_entry_t *entry = cursor_entry_for_id(manager, ctx->id);
-        if (entry == NULL) {
+        int index = cursor_entry_index(manager, ctx->id);
+        cursor_entry_t *entry = index >= 0 ? array_list_get(manager->cursors, index) : NULL;
+        if (entry != NULL) {
+            if (entry->cursor != NULL) {
+                SDL_FreeCursor(entry->cursor);
+            }
+            entry->cursor = cursor;
+        } else {
             entry = array_list_add(manager->cursors, -1);
-        } else if (entry->cursor != NULL) {
-            SDL_FreeCursor(entry->cursor);
-            entry->cursor = NULL;
+            if (entry != NULL) {
+                entry->id = ctx->id;
+                entry->cursor = cursor;
+            } else {
+                SDL_FreeCursor(cursor);
+            }
         }
         if (entry != NULL) {
-            entry->id = ctx->id;
-            entry->cursor = cursor;
+            cursor_ids_remember(manager, ctx->id);
             commons_log_info("StreamManager", "Cursor image %llu ready: %dx%d", (unsigned long long) ctx->id,
                              ctx->width, ctx->height);
-        } else {
-            SDL_FreeCursor(cursor);
         }
     }
     if (manager->cursor_visible && manager->cursor_id == ctx->id) {
@@ -589,16 +663,23 @@ static void cursor_image_main(app_t *app, void *context) {
 }
 
 static void cursor_delete_main(app_t *app, void *context) {
-    (void) app;
     cursor_delete_ctx_t *ctx = context;
     stream_manager_t *manager = ctx->manager;
-    cursor_entry_t *entry = cursor_entry_for_id(manager, ctx->id);
-    if (entry != NULL) {
-        if (entry->cursor != NULL) {
-            SDL_FreeCursor(entry->cursor);
-            entry->cursor = NULL;
+    if (manager->cursors != NULL) {
+        int index = cursor_entry_index(manager, ctx->id);
+        if (index >= 0) {
+            cursor_entry_t *entry = array_list_get(manager->cursors, index);
+            if (entry != NULL && entry->cursor != NULL) {
+                SDL_FreeCursor(entry->cursor);
+                entry->cursor = NULL;
+            }
+            array_list_remove(manager->cursors, index);
         }
-        entry->id = 0;
+        cursor_ids_forget(manager, ctx->id);
+        if (manager->cursor_id == ctx->id) {
+            manager->cursor_id = 0;
+            cursor_apply_main(app, manager);
+        }
     }
     free(ctx);
 }
@@ -623,6 +704,11 @@ static void cursors_reset(stream_manager_t *manager) {
         SDL_FreeCursor(manager->blank_cursor);
         manager->blank_cursor = NULL;
     }
+    if (manager->cursor_mutex != NULL) {
+        SDL_LockMutex(manager->cursor_mutex);
+        manager->cursor_ids_count = 0;
+        SDL_UnlockMutex(manager->cursor_mutex);
+    }
     manager->cursor_id = 0;
     manager->cursor_visible = true;
 }
@@ -633,6 +719,10 @@ static void cursors_destroy(stream_manager_t *manager) {
     if (manager->cursors != NULL) {
         array_list_destroy(manager->cursors);
         manager->cursors = NULL;
+    }
+    if (manager->cursor_mutex != NULL) {
+        SDL_DestroyMutex(manager->cursor_mutex);
+        manager->cursor_mutex = NULL;
     }
 }
 

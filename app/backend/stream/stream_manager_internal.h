@@ -5,6 +5,11 @@
 
 #include "array_list.h"
 
+#define CURSOR_IDS_MAX 64
+// Steam cursors are small; the cap also keeps width * height * 4 from overflowing
+// on the 32 bit webOS target.
+#define CURSOR_MAX_DIMENSION 512
+
 typedef enum stream_manager_state_t {
     STREAM_MANAGER_STATE_IDLE,
     STREAM_MANAGER_STATE_CONNECTING,
@@ -29,9 +34,14 @@ struct stream_manager_t {
     int capture_width, capture_height;
     int overlay_height;
 
-    // Cursor images sent by the host (main thread only)
+    // Cursor images sent by the host. The SDL cursors are main thread only;
+    // cursor_ids mirrors which images exist so the session thread can answer
+    // setCursor without a blocking round trip to the main thread.
     array_list_t *cursors;
     SDL_Cursor *blank_cursor;
     uint64_t cursor_id;
     bool cursor_visible;
+    SDL_mutex *cursor_mutex;
+    uint64_t cursor_ids[CURSOR_IDS_MAX];
+    int cursor_ids_count;
 };
