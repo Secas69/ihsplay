@@ -147,23 +147,27 @@ stream_manager_t *stream_manager_create(app_t *app) {
 }
 
 void stream_manager_destroy(stream_manager_t *manager) {
-    if (manager->state != STREAM_MANAGER_STATE_IDLE) {
+    if (manager->session != NULL) {
         // The worker posts main-thread actions, so it must not be joined while
         // the main thread stops processing them: drain until it finalized.
+        manager->tearing_down = true;
+        if (manager->back_timer != 0) {
+            SDL_RemoveTimer(manager->back_timer);
+            manager->back_timer = 0;
+        }
         manager->requested_disconnect = true;
-        if (manager->session != NULL) {
+        if (manager->state != STREAM_MANAGER_STATE_IDLE) {
             IHS_SessionDisconnect(manager->session);
         }
         Uint32 deadline = SDL_GetTicks() + 5000;
-        while (manager->session != NULL && manager->state != STREAM_MANAGER_STATE_IDLE &&
-               !SDL_TICKS_PASSED(deadline, SDL_GetTicks())) {
+        while (manager->session != NULL && !SDL_TICKS_PASSED(deadline, SDL_GetTicks())) {
             stream_manager_drain_main(manager->app);
             SDL_Delay(1);
         }
-        if (manager->state != STREAM_MANAGER_STATE_IDLE) {
+        if (manager->session != NULL) {
             commons_log_warn("StreamManager", "Session did not finish within 5s, tearing down anyway");
+            destroy_session_main(manager->app, manager->session);
         }
-        destroy_session_main(manager->app, manager->session);
     }
     listeners_list_destroy(manager->listeners);
     cursors_destroy(manager);
@@ -215,7 +219,7 @@ void stream_manager_unregister_listener(stream_manager_t *manager, const stream_
 
 bool stream_manager_start_session(stream_manager_t *manager, const IHS_SessionInfo *info) {
     app_assert_main_thread(manager->app);
-    if (manager->state != STREAM_MANAGER_STATE_IDLE) {
+    if (manager->state != STREAM_MANAGER_STATE_IDLE || manager->session != NULL) {
         return false;
     }
     // Reset all states for last session
@@ -384,8 +388,9 @@ static void session_finalized(IHS_Session *session, void *context) {
     stream_manager_t *manager = (stream_manager_t *) context;
     assert(manager->state == STREAM_MANAGER_STATE_DISCONNECTING);
     assert(manager->session == session);
-    manager->state = STREAM_MANAGER_STATE_IDLE;
-    commons_log_info("StreamManager", "Change state to IDLE");
+    // The state stays DISCONNECTING until destroy_session_main tore the session
+    // down, so a new session cannot be started while the old one is half gone.
+    commons_log_info("StreamManager", "Session finalized");
     app_run_on_main(manager->app, destroy_session_main, session);
 }
 
@@ -406,7 +411,11 @@ static void session_connected(IHS_Session *session, void *context) {
             .manager = manager,
             .arg1 = (void *) IHS_SessionGetInfo(session),
     };
-    app_run_on_main_sync(manager->app, session_connected_main, &ec);
+    // Skipped while shutting down: the main thread drains the queue but must not
+    // block this thread, otherwise it could never join it.
+    if (!manager->tearing_down) {
+        app_run_on_main_sync(manager->app, session_connected_main, &ec);
+    }
     if (manager->app->settings->enable_input) {
         IHS_SessionHIDNotifyDeviceChange(session);
     }
@@ -428,7 +437,10 @@ static void session_disconnected(IHS_Session *session, void *context) {
             .arg1 = (void *) IHS_SessionGetInfo(session),
             .value1 = requested
     };
-    app_run_on_main_sync(manager->app, session_disconnected_main, &ec);
+    // See session_connected: don't block on the main thread while shutting down.
+    if (!manager->tearing_down) {
+        app_run_on_main_sync(manager->app, session_disconnected_main, &ec);
+    }
 }
 
 static void session_show_cursor(IHS_Session *session, float x, float y, void *context) {
@@ -712,16 +724,35 @@ static void cursor_image_main(app_t *app, void *context) {
             entry->cursor = cursor;
         } else {
             // Keep the cache bounded: a host that never deletes cursors must not
-            // grow it without limit.
+            // grow it without limit. Never evict the cursor that is in use.
             while (array_list_size(manager->cursors) >= CURSOR_IDS_MAX) {
-                cursor_entry_t *oldest = array_list_get(manager->cursors, 0);
+                int victim = -1;
+                for (int i = 0, j = array_list_size(manager->cursors); i < j; ++i) {
+                    cursor_entry_t *candidate = array_list_get(manager->cursors, i);
+                    if (candidate != NULL && candidate->id != manager->cursor_id) {
+                        victim = i;
+                        break;
+                    }
+                }
+                if (victim < 0) {
+                    break;
+                }
+                cursor_entry_t *oldest = array_list_get(manager->cursors, victim);
                 if (oldest != NULL) {
                     cursor_ids_forget(manager, oldest->id);
                     if (oldest->cursor != NULL) {
                         SDL_FreeCursor(oldest->cursor);
+                        oldest->cursor = NULL;
                     }
                 }
-                cursor_entry_remove_at(manager, 0);
+                cursor_entry_remove_at(manager, victim);
+            }
+            if (manager->cursor_id != 0 && cursor_entry_index(manager, manager->cursor_id) < 0) {
+                // The selected cursor is gone: fall back to the system pointer.
+                manager->cursor_id = 0;
+                if (manager->cursor_visible) {
+                    SDL_SetCursor(SDL_GetDefaultCursor());
+                }
             }
             entry = array_list_add(manager->cursors, -1);
             if (entry != NULL) {
@@ -818,9 +849,11 @@ static void destroy_session_main(app_t *app, void *context) {
         return;
     }
     manager->session_destroyed = true;
-    manager->session = NULL;
     IHS_SessionThreadedJoin(session);
     IHS_SessionDestroy(session);
+    manager->session = NULL;
+    manager->state = STREAM_MANAGER_STATE_IDLE;
+    commons_log_info("StreamManager", "Change state to IDLE");
     cursors_reset(manager);
     stream_media_destroy(manager->media);
     manager->media = NULL;

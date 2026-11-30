@@ -30,6 +30,7 @@ struct stream_manager_t {
     bool overlay_opened;
     bool requested_disconnect;
     bool session_destroyed;
+    bool tearing_down;
 
     int viewport_width, viewport_height;
     int capture_width, capture_height;
