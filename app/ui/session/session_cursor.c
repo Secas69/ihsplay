@@ -274,6 +274,13 @@ void session_cursor_set_visible(session_cursor_t *cursor, bool visible) {
     cursor_apply(cursor);
 }
 
+bool session_cursor_is_shown(session_cursor_t *cursor) {
+    if (cursor == NULL || !cursor->visible) {
+        return false;
+    }
+    return cursor_image_for_id(cursor, cursor->selected_id) != NULL;
+}
+
 void session_cursor_set_scale(session_cursor_t *cursor, float scale) {
     if (cursor == NULL || scale <= 0.0f) {
         return;

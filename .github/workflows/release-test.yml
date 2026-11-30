@@ -1,0 +1,116 @@
+name: Build and publish the test variant
+
+# Builds the side-by-side test variant (separate app id "de.secas69.ihsplay.test",
+# title "IHSplay (Test)") and keeps overwriting one prerelease named
+# "test-latest", so the Homebrew index URL for it never changes:
+#   https://github.com/<owner>/<repo>/releases/download/test-latest/apps.json
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BUILD_TYPE: Release
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  build-webos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install host dependencies
+        run: sudo apt-get update -qq && sudo apt-get -y -qq install jq
+
+      - name: Download webOS packaging tool
+        uses: robinraju/release-downloader@v1.9
+        with:
+          repository: "webosbrew/ares-cli-rs"
+          latest: true
+          fileName: "ares-package_*_amd64.deb"
+          out-file-path: "temp"
+
+      - name: Download Homebrew toolbox
+        uses: robinraju/release-downloader@v1.9
+        with:
+          repository: "webosbrew/dev-toolbox-cli"
+          latest: true
+          fileName: "webosbrew-toolbox-*_amd64.deb"
+          out-file-path: "temp"
+
+      - name: Install webOS packaging tools
+        run: sudo apt-get install -y ./temp/*.deb
+
+      - name: Download webOS NDK
+        uses: robinraju/release-downloader@v1.9
+        with:
+          repository: "openlgtv/buildroot-nc4"
+          latest: true
+          fileName: "arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz"
+          out-file-path: "/tmp"
+
+      - name: Extract webOS NDK
+        working-directory: /tmp
+        run: |
+          tar xzf arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz
+          ./arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh
+
+      - name: Locate toolchain file
+        run: |
+          toolchain_file=$(find /tmp/arm-webos-linux-gnueabi_sdk-buildroot \
+            -path '*share/buildroot/toolchainfile.cmake' -print -quit)
+          if [ -z "$toolchain_file" ]; then
+            echo "::error::toolchainfile.cmake not found in the SDK"
+            exit 1
+          fi
+          echo "Using toolchain file: $toolchain_file"
+          echo "TOOLCHAIN_FILE=$toolchain_file" >> "$GITHUB_ENV"
+
+      - name: Build ipk (test variant)
+        run: ./tools/webos/easy_build.sh -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DIHSPLAY_TEST_VARIANT=ON
+
+      - name: Verify ipk
+        continue-on-error: true
+        run: |
+          ls -l dist
+          webosbrew-ipk-verify -f markdown -d -o "$GITHUB_STEP_SUMMARY" dist/*.ipk
+
+      - name: Generate Homebrew repository index
+        run: |
+          bash tools/webos/create_repository.sh \
+            "$GITHUB_REPOSITORY" \
+            "test-latest" \
+            dist/de.secas69.ihsplay.test.manifest.json \
+            "dist/de.secas69.ihsplay.test_*.ipk" \
+            dist/apps.json \
+            "Test build: hides the webOS pointer while streaming"
+
+      - name: Show manifest and index
+        run: |
+          cat dist/de.secas69.ihsplay.test.manifest.json
+          cat dist/apps.json
+
+      # The tag is created once and then reused; the assets are replaced on every
+      # run so the download URL stays stable.
+      - name: Publish prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-latest
+          name: IHSplay test variant
+          body: |
+            Test build with a separate app id so it can be installed next to the
+            regular app. Assets are overwritten on every run of the
+            "Build and publish the test variant" workflow.
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          files: |
+            dist/*.ipk
+            dist/*.manifest.json
+            dist/apps.json

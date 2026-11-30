@@ -40,6 +40,9 @@ void session_cursor_delete(session_cursor_t *cursor, uint64_t id);
 /** Visibility as requested by the host. */
 void session_cursor_set_visible(session_cursor_t *cursor, bool visible);
 
+/** True while the overlay really draws a cursor. */
+bool session_cursor_is_shown(session_cursor_t *cursor);
+
 /** Viewport pixels per capture pixel, used to scale the cursor like the video. */
 void session_cursor_set_scale(session_cursor_t *cursor, float scale);
 

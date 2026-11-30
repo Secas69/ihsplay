@@ -7,6 +7,7 @@
 #include "app.h"
 #include "ui/app_ui.h"
 #include "ui/session/session_cursor.h"
+#include "config.h"
 #include "util/listeners_list.h"
 
 #include "ihslib/hid/sdl.h"
@@ -708,6 +709,17 @@ static void cursor_ids_forget(stream_manager_t *manager, uint64_t id) {
     SDL_UnlockMutex(manager->cursor_mutex);
 }
 
+// With the test variant the drawn overlay cursor replaces webOS' pointer, since
+// both would otherwise be visible at the same time.
+static void cursor_sync_system_visible(stream_manager_t *manager) {
+#if IHSPLAY_HIDE_SYSTEM_CURSOR
+    bool drawn = session_cursor_is_shown(manager->cursor_overlay);
+    SDL_ShowCursor(drawn ? SDL_DISABLE : SDL_ENABLE);
+#else
+    (void) manager;
+#endif
+}
+
 static void cursor_apply_main(app_t *app, void *context) {
     (void) app;
     stream_manager_t *manager = context;
@@ -719,6 +731,7 @@ static void cursor_apply_main(app_t *app, void *context) {
         if (blank != NULL) {
             SDL_SetCursor(blank);
         }
+        cursor_sync_system_visible(manager);
         return;
     }
     int index = cursor_entry_index(manager, manager->cursor_id);
@@ -726,10 +739,12 @@ static void cursor_apply_main(app_t *app, void *context) {
         cursor_entry_t *entry = array_list_get(manager->cursors, index);
         if (entry != NULL && entry->cursor != NULL) {
             SDL_SetCursor(entry->cursor);
+            cursor_sync_system_visible(manager);
             return;
         }
     }
     SDL_SetCursor(SDL_GetDefaultCursor());
+    cursor_sync_system_visible(manager);
 }
 
 static float stream_cursor_scale(const stream_manager_t *manager) {

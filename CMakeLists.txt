@@ -29,6 +29,11 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/core/scripts ${CMAKE_SOURCE_DI
 option(IHSPLAY_WIP_FEATURES "Enable Work-in-Progress Features" OFF)
 option(IHSPLAY_FEATURE_FORCE_FULLSCREEN "Force full screen mode" OFF)
 
+# Side-by-side test variant: separate app id and title so it can be installed
+# next to the regular build, plus experimental behaviour behind the flag.
+option(IHSPLAY_TEST_VARIANT "Build the installable test variant" OFF)
+set(IHSPLAY_HIDE_SYSTEM_CURSOR ${IHSPLAY_TEST_VARIANT})
+
 set(IHSPLAY_FEATURE_LIBCEC ON)
 
 option(COMMONS_LV_SDL_IMG_USE_IMAGE "Don't use SDL_Image" OFF)
