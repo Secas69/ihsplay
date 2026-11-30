@@ -29,6 +29,7 @@ struct stream_manager_t {
     int back_counter;
     bool overlay_opened;
     bool requested_disconnect;
+    bool session_destroyed;
 
     int viewport_width, viewport_height;
     int capture_width, capture_height;

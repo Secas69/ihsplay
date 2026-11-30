@@ -66,6 +66,12 @@ static void cursor_ids_forget(stream_manager_t *manager, uint64_t id);
 
 static void destroy_session_main(app_t *app, void *context);
 
+static void stream_manager_drain_main(app_t *app);
+
+static void discard_queued_cursor_actions(void);
+
+static void cursor_entry_remove_at(stream_manager_t *manager, int index);
+
 static void controller_back_pressed(stream_manager_t *manager);
 
 static void controller_back_released(stream_manager_t *manager);
@@ -141,18 +147,61 @@ stream_manager_t *stream_manager_create(app_t *app) {
 }
 
 void stream_manager_destroy(stream_manager_t *manager) {
-    switch (manager->state) {
-        case STREAM_MANAGER_STATE_IDLE: {
-            break;
+    if (manager->state != STREAM_MANAGER_STATE_IDLE) {
+        // The worker posts main-thread actions, so it must not be joined while
+        // the main thread stops processing them: drain until it finalized.
+        manager->requested_disconnect = true;
+        if (manager->session != NULL) {
+            IHS_SessionDisconnect(manager->session);
         }
-        default: {
-            destroy_session_main(manager->app, manager->session);
-            break;
+        Uint32 deadline = SDL_GetTicks() + 5000;
+        while (manager->session != NULL && manager->state != STREAM_MANAGER_STATE_IDLE &&
+               !SDL_TICKS_PASSED(deadline, SDL_GetTicks())) {
+            stream_manager_drain_main(manager->app);
+            SDL_Delay(1);
         }
+        if (manager->state != STREAM_MANAGER_STATE_IDLE) {
+            commons_log_warn("StreamManager", "Session did not finish within 5s, tearing down anyway");
+        }
+        destroy_session_main(manager->app, manager->session);
     }
     listeners_list_destroy(manager->listeners);
     cursors_destroy(manager);
     free(manager);
+}
+
+// Runs queued main-thread actions without the normal event handling. Only used
+// while tearing down, where the UI is gone and other events are irrelevant.
+static void stream_manager_drain_main(app_t *app) {
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type != APP_RUN_ON_MAIN || event.user.data1 == NULL) {
+            continue;
+        }
+        app_run_action_fn action = (app_run_action_fn) event.user.data1;
+        action(app, event.user.data2);
+    }
+}
+
+// Frees queued cursor actions that will never run because the app quits.
+static void discard_queued_cursor_actions(void) {
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type != APP_RUN_ON_MAIN) {
+            continue;
+        }
+        app_run_action_fn action = (app_run_action_fn) event.user.data1;
+        void *data = event.user.data2;
+        if (action == cursor_image_main) {
+            cursor_image_ctx_t *ctx = data;
+            if (ctx != NULL) {
+                free(ctx->pixels);
+                free(ctx);
+            }
+        } else if (action == cursor_select_main || action == cursor_delete_main) {
+            free(data);
+        }
+    }
 }
 
 void stream_manager_register_listener(stream_manager_t *manager, const stream_manager_listener_t *listener,
@@ -174,6 +223,7 @@ bool stream_manager_start_session(stream_manager_t *manager, const IHS_SessionIn
     manager->back_timer = 0;
     manager->overlay_opened = false;
     manager->requested_disconnect = false;
+    manager->session_destroyed = false;
     cursors_reset(manager);
 
     stream_media_session_t *media = stream_media_create(manager);
@@ -430,6 +480,9 @@ static bool session_delete_cursor(IHS_Session *session, uint64_t cursorId, void 
     if (manager->cursor_mutex == NULL) {
         return false;
     }
+    // Forget the id right away: a SetCursor for it arriving before the main
+    // thread processes the deletion must make the library re-request the image.
+    cursor_ids_forget(manager, cursorId);
     cursor_delete_ctx_t *ctx = calloc(1, sizeof(cursor_delete_ctx_t));
     if (ctx == NULL) {
         return false;
@@ -516,6 +569,23 @@ static int cursor_entry_index(stream_manager_t *manager, uint64_t id) {
         }
     }
     return -1;
+}
+
+// Removes an entry without shifting: array_list_remove() computes a memmove
+// length that is off by one for every index but the last one.
+static void cursor_entry_remove_at(stream_manager_t *manager, int index) {
+    int last = array_list_size(manager->cursors) - 1;
+    if (index < 0 || index > last) {
+        return;
+    }
+    if (index != last) {
+        cursor_entry_t *dst = array_list_get(manager->cursors, index);
+        cursor_entry_t *src = array_list_get(manager->cursors, last);
+        if (dst != NULL && src != NULL) {
+            *dst = *src;
+        }
+    }
+    array_list_remove(manager->cursors, last);
 }
 
 // Mirror of the cached ids, readable from the session thread without blocking.
@@ -641,6 +711,18 @@ static void cursor_image_main(app_t *app, void *context) {
             }
             entry->cursor = cursor;
         } else {
+            // Keep the cache bounded: a host that never deletes cursors must not
+            // grow it without limit.
+            while (array_list_size(manager->cursors) >= CURSOR_IDS_MAX) {
+                cursor_entry_t *oldest = array_list_get(manager->cursors, 0);
+                if (oldest != NULL) {
+                    cursor_ids_forget(manager, oldest->id);
+                    if (oldest->cursor != NULL) {
+                        SDL_FreeCursor(oldest->cursor);
+                    }
+                }
+                cursor_entry_remove_at(manager, 0);
+            }
             entry = array_list_add(manager->cursors, -1);
             if (entry != NULL) {
                 entry->id = ctx->id;
@@ -673,7 +755,7 @@ static void cursor_delete_main(app_t *app, void *context) {
                 SDL_FreeCursor(entry->cursor);
                 entry->cursor = NULL;
             }
-            array_list_remove(manager->cursors, index);
+            cursor_entry_remove_at(manager, index);
         }
         cursor_ids_forget(manager, ctx->id);
         if (manager->cursor_id == ctx->id) {
@@ -715,6 +797,7 @@ static void cursors_reset(stream_manager_t *manager) {
 
 // Must be called on the main thread, after the active session is gone.
 static void cursors_destroy(stream_manager_t *manager) {
+    discard_queued_cursor_actions();
     cursors_reset(manager);
     if (manager->cursors != NULL) {
         array_list_destroy(manager->cursors);
@@ -727,12 +810,20 @@ static void cursors_destroy(stream_manager_t *manager) {
 }
 
 static void destroy_session_main(app_t *app, void *context) {
-    (void) app;
+    stream_manager_t *manager = app->stream_manager;
     IHS_Session *session = context;
+    // The session can be torn down from two paths: the queued finalize action and
+    // the synchronous shutdown in stream_manager_destroy.
+    if (manager == NULL || manager->session_destroyed) {
+        return;
+    }
+    manager->session_destroyed = true;
+    manager->session = NULL;
     IHS_SessionThreadedJoin(session);
     IHS_SessionDestroy(session);
-    stream_media_destroy(app->stream_manager->media);
-    app->stream_manager->media = NULL;
+    cursors_reset(manager);
+    stream_media_destroy(manager->media);
+    manager->media = NULL;
 }
 
 static void controller_back_pressed(stream_manager_t *manager) {
