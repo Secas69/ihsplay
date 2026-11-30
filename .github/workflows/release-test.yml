@@ -8,6 +8,10 @@ name: Build and publish the test variant
 on:
   workflow_dispatch:
 
+concurrency:
+  group: release-test-latest
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -73,7 +77,13 @@ jobs:
           echo "TOOLCHAIN_FILE=$toolchain_file" >> "$GITHUB_ENV"
 
       - name: Build ipk (test variant)
-        run: ./tools/webos/easy_build.sh -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DIHSPLAY_TEST_VARIANT=ON
+        run: |
+          # A build number keeps the version moving so Homebrew Channel offers an
+          # update after every rebuild.
+          ./tools/webos/easy_build.sh \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DIHSPLAY_TEST_VARIANT=ON \
+            -DIHSPLAY_APP_VERSION="0.0.${GITHUB_RUN_NUMBER}"
 
       - name: Verify ipk
         continue-on-error: true
@@ -89,7 +99,7 @@ jobs:
             dist/de.secas69.ihsplay.test.manifest.json \
             "dist/de.secas69.ihsplay.test_*.ipk" \
             dist/apps.json \
-            "Test build: hides the webOS pointer while streaming"
+            "Test build: hides the webOS pointer while the host cursor is drawn"
 
       - name: Show manifest and index
         run: |

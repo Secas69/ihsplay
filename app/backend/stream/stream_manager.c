@@ -76,6 +76,10 @@ static void discard_queued_cursor_actions(void);
 
 static void cursor_entry_remove_at(stream_manager_t *manager, int index);
 
+static void cursor_apply_main(app_t *app, void *context);
+
+static void cursor_sync_system_visible(stream_manager_t *manager);
+
 static float stream_cursor_scale(const stream_manager_t *manager);
 
 static void stream_cursor_host_position(stream_manager_t *manager, float x, float y);
@@ -395,6 +399,12 @@ bool stream_manager_set_overlay_opened(stream_manager_t *manager, bool opened) {
     }
     manager->overlay_opened = opened;
     stream_media_set_overlay_shown(manager->media, opened);
+#if IHSPLAY_HIDE_SYSTEM_CURSOR
+    // While the local overlay is open its own UI needs the system pointer, and the
+    // frozen host cursor must not sit on top of it.
+    session_cursor_set_visible(manager->cursor_overlay, !opened && manager->cursor_visible);
+    cursor_apply_main(manager->app, manager);
+#endif
     if (opened) {
         app_post_event(manager->app, APP_UI_REQUEST_OVERLAY, NULL, NULL);
     } else {
@@ -710,10 +720,11 @@ static void cursor_ids_forget(stream_manager_t *manager, uint64_t id) {
 }
 
 // With the test variant the drawn overlay cursor replaces webOS' pointer, since
-// both would otherwise be visible at the same time.
+// both would otherwise be visible at the same time. The system pointer is kept
+// while no cursor is drawn, so the user never ends up without any pointer.
 static void cursor_sync_system_visible(stream_manager_t *manager) {
 #if IHSPLAY_HIDE_SYSTEM_CURSOR
-    bool drawn = session_cursor_is_shown(manager->cursor_overlay);
+    bool drawn = !manager->overlay_opened && session_cursor_is_shown(manager->cursor_overlay);
     SDL_ShowCursor(drawn ? SDL_DISABLE : SDL_ENABLE);
 #else
     (void) manager;

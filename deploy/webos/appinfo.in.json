@@ -6,7 +6,7 @@
   "largeIcon": "largeIcon.png",
   "iconColor": "#ffffff",
   "title": "@IHSPLAY_APP_TITLE@",
-  "version": "@PROJECT_VERSION@",
+  "version": "@IHSPLAY_APP_VERSION@",
   "requiredPermissions": [
     "settings",
     "activities.callbacks"
